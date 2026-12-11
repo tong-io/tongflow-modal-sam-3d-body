@@ -3,9 +3,9 @@
 Run:
   modal run download.py::download
 
-Prewarms the gated SAM 3D Body checkpoint and the MoGe-2 FOV estimator into
-the shared HF cache on the ``models`` volume. The ViTDet detector pkl is
-fetched on first boot and persisted by the runtime's volume commit.
+Prewarms the gated SAM 3D Body checkpoint and the SAM 3 detector into the
+shared HF cache on the ``models`` volume. (MoGe-2 and ViTDet are no longer
+used — see deploy.py for the licensing reasons.)
 
 Self-contained: do not import other local modules.
 """
@@ -18,7 +18,7 @@ import modal
 
 REPOS = [
     os.environ.get("SAM_3D_BODY_MODEL", "facebook/sam-3d-body-dinov3"),
-    "Ruicheng/moge-2-vitl-normal",
+    "facebook/sam3",
 ]
 
 volume = modal.Volume.from_name("models", create_if_missing=True)

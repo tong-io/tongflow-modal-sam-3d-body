@@ -7,13 +7,19 @@ Implements two slots:
 - ``video-gen-model``: monocular video motion capture -> animated MHR
   character GLB (body + hands; face/jaw branches unlocked experimentally).
 
-Pipeline per call: ViTDet-H detects people, MoGe-2 estimates the camera FOV,
-SAM 3D Body regresses the full-body MHR mesh per person; the meshes are merged
-and exported as one GLB.
+Pipeline per call: SAM 3 detects people (text prompt "person"), SAM 3D Body
+regresses the full-body MHR mesh per person with default camera intrinsics;
+the meshes are merged and exported as one GLB.
 
-The ``facebook/sam-3d-body-*`` checkpoints are gated on Hugging Face: accept
-the terms on the repo page, then put that account's ``HF_TOKEN`` in TongFlow
-Settings before first use.
+Licensing (checked 2026-12-11): every component is commercially usable —
+SAM 3D Body / DINOv3 / SAM 3 weights (SAM License family), MHR (Apache-2.0).
+Upstream's default ViTDet-H detector was dropped (its COCO weights carry no
+licence and are fine-tuned from CC BY-NC MAE weights), and so was the MoGe-2
+FOV estimator (weights relicensed CC BY-NC-SA 4.0 on 2026-12-11).
+
+The ``facebook/sam-3d-body-*`` and ``facebook/sam3`` checkpoints are gated on
+Hugging Face: accept the terms on both repo pages, then put that account's
+``HF_TOKEN`` in TongFlow Settings before first use.
 
 Deploy:           modal deploy deploy.py
 Download weights: modal run download.py::download
@@ -68,6 +74,9 @@ REPO_URL = "https://github.com/facebookresearch/sam-3d-body.git"
 # Pin the upstream revision so redeploys are reproducible (main moves).
 REPO_REV = "b5c765a0d89d789985e186d396315e7590887b94"
 REPO_DIR = "/app/sam-3d-body"
+# SAM 3 (detector) — pinned for reproducible builds.
+SAM3_URL = "https://github.com/facebookresearch/sam3.git"
+SAM3_REV = "e5c4f025d249bee7882e25251e6c331f3830d101"
 
 # Plugin-internal knobs — NOT ABI fields.
 MODEL_ID = os.environ.get("SAM_3D_BODY_MODEL", "facebook/sam-3d-body-dinov3")
@@ -82,12 +91,11 @@ secrets = modal.Secret.from_dict({"HF_TOKEN": os.environ.get("HF_TOKEN", "")})
 app = modal.App(Path(__file__).resolve().parent.name)
 
 image = (
-    # devel base: detectron2 compiles its CUDA ops from source at build time.
+    # devel base + clang were needed when detectron2 (ViTDet) compiled its CUDA
+    # ops here; kept so the image stays close to the verified build.
     modal.Image.from_registry(
         "nvidia/cuda:12.8.1-devel-ubuntu22.04", add_python="3.11"
     )
-    # clang: Modal's add_python is clang-built, so distutils links extension
-    # modules (detectron2's _C) with `clang++`.
     .apt_install("git", "clang", "libgl1", "libglib2.0-0")
     .env({"TORCH_CUDA_ARCH_LIST": "8.6;8.9;9.0"})
     .pip_install(
@@ -122,21 +130,18 @@ image = (
         "pycocotools",
         "huggingface_hub",
         "trimesh",
-        # detectron2 is installed with --no-deps below; these are its runtime
-        # dependencies not otherwise pulled in.
-        "cloudpickle",
-        "tabulate",
         "omegaconf",
+        # SAM 3 runtime deps (sam3 itself is installed with --no-deps below:
+        # its numpy<2 pin would fight opencv's numpy>=2).
+        "ftfy==6.1.1",
+        "regex",
+        "iopath>=0.1.10",
+        "tqdm",
+        "psutil",  # imported at module level by sam3_video_predictor, undeclared
+        # sam3 locates its BPE vocab via pkg_resources (gone in setuptools 81).
+        "setuptools<81",
     )
-    # wheel/ninja must predate detectron2: --no-build-isolation reuses the
-    # ambient env, and setuptools errors with "invalid command 'bdist_wheel'"
-    # without them.
-    .pip_install("wheel", "setuptools", "ninja")
-    .pip_install(
-        "git+https://github.com/facebookresearch/detectron2.git@a1ce2f9",
-        extra_options="--no-build-isolation --no-deps",
-    )
-    .pip_install("git+https://github.com/microsoft/MoGe.git")
+    .pip_install(f"git+{SAM3_URL}@{SAM3_REV}", extra_options="--no-deps")
     .pip_install("tongflow==1.0.0", "fastapi[standard]")
     .run_commands(
         f"git clone {REPO_URL} {REPO_DIR}",
@@ -150,9 +155,13 @@ image = (
         f"{REPO_DIR}/sam_3d_body/models/heads/mhr_head.py",
         "sed -i 's/pred_pose_euler\\[:, -3:\\] = 0/pass  # jaw unlocked/' "
         f"{REPO_DIR}/sam_3d_body/models/heads/mhr_head.py",
+        # SAM 3 detector runs under bf16 autocast (see _boot); its boxes come
+        # back as bfloat16, which numpy cannot take.
+        "sed -i 's/boxes = boxes\\[confident_idx\\].cpu().numpy()/boxes = boxes[confident_idx].float().cpu().numpy()/' "
+        f"{REPO_DIR}/tools/build_detector.py",
     )
     # The repo is not a package: import sam_3d_body/tools straight from the
-    # clone. Caches (HF snapshot, ViTDet pkl, MoGe) live on the volume.
+    # clone. Caches (HF snapshots of SAM 3D Body and SAM 3) live on the volume.
     .env(
         {
             "PYTHONPATH": f"{REPO_DIR}:/opt/sam3d_plugin",
@@ -191,18 +200,32 @@ class Inference:
         """Load the estimator stack once; reused across calls (warm)."""
         from sam_3d_body import SAM3DBodyEstimator, load_sam_3d_body_hf
         from tools.build_detector import HumanDetector
-        from tools.build_fov_estimator import FOVEstimator
 
         model, model_cfg = load_sam_3d_body_hf(MODEL_ID, device="cuda")
         self.estimator = SAM3DBodyEstimator(
             sam_3d_body_model=model,
             model_cfg=model_cfg,
-            human_detector=HumanDetector(name="vitdet", device="cuda"),
+            # SAM 3 instead of upstream's default ViTDet (licence, see top).
+            human_detector=HumanDetector(name="sam3", device="cuda"),
             human_segmentor=None,
-            fov_estimator=FOVEstimator(name="moge2", device="cuda"),
+            # No FOV estimator: MoGe-2 is non-commercial; default intrinsics.
+            fov_estimator=None,
         )
-        # Persist whatever the first boot downloaded (HF snapshots, ViTDet
-        # pkl) so later cold starts are download-free.
+        # SAM 3 is meant to run under bf16 autocast (its own examples enter it
+        # globally); without it the detector fails with a BFloat16/Float
+        # matmul mismatch. Scope it to detection only.
+        import torch
+
+        det = self.estimator.detector
+        _detect = det.detector_func
+
+        def _detect_bf16(detector, img, **kwargs):
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                return _detect(detector, img, **kwargs)
+
+        det.detector_func = _detect_bf16
+        # Persist whatever the first boot downloaded (HF snapshots) so later
+        # cold starts are download-free.
         volume.commit()
 
     @modal.method()
